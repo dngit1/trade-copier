@@ -404,7 +404,10 @@ async def fan_out(master_id: str, parts: list, t0: Optional[float] = None) -> No
             continue
         oid, inst, action, otype, qty, limit, stop, oco, tif = parts[2:11]
         q = scale_qty(int(qty), fs)
-        jobs.append(send(fs, kind, f"{oid}|{inst}|{action}|{otype}|{q}|{limit}|{stop}|{oco}|{tif}", t0))
+        # Master add-on v10 adds a 12th field: "x" marks a stop/target that closes the master's position.
+        # Followers (v10) only place those against a position they actually hold. Older add-ons ignore it.
+        flag = f"|{parts[11]}" if len(parts) > 11 and parts[11] else ""
+        jobs.append(send(fs, kind, f"{oid}|{inst}|{action}|{otype}|{q}|{limit}|{stop}|{oco}|{tif}{flag}", t0))
     if jobs:
         await asyncio.gather(*jobs)
 
@@ -744,6 +747,11 @@ async def follower_socket(ws: WebSocket):
                 except ValueError:
                     pass
                 await on_limit_hit(fs, parts[1] if parts[1] in DAILY_STOP_REASONS else "loss_limit", from_addon=True)
+            elif parts[0] == "note" and len(parts) >= 2:
+                # Something the follower add-on decided on its own, e.g. skipping a stop/target
+                # because it never got into the trade.
+                log_event("note", fs.id, text)
+                await alert(f"{fs.id}: {'|'.join(parts[1:])}")
             elif parts[0] == "ack":
                 log_event("ack", fs.id, text)
                 sent = SENT_AT.pop(int(parts[1]), None) if len(parts) > 2 and parts[1].isdigit() else None
