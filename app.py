@@ -183,7 +183,29 @@ def save_setting(k: str, v: dict) -> None:
     DB.commit()
 
 
-EDITABLE = ("multiplier", "max_contracts", "daily_loss_limit", "daily_profit_target", "master_id")
+EDITABLE = ("multiplier", "max_contracts", "daily_loss_limit", "daily_profit_target", "master_id", "copy_window")
+
+# Copy hours: "HH:MM-HH:MM" in Chicago time (CME exchange time); "" = copy all the time.
+# A window may cross midnight, e.g. "18:00-02:00".
+WINDOW_TZ = ZoneInfo("America/Chicago")
+_WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_window(text: str) -> Optional[tuple]:
+    m = _WINDOW_RE.match((text or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2)), int(m.group(3)) * 60 + int(m.group(4))
+
+
+def in_copy_window(fs, now: Optional[datetime] = None) -> bool:
+    w = parse_window(fs.cfg.get("copy_window") or "")
+    if not w:
+        return True
+    t = (now or datetime.now(WINDOW_TZ)).astimezone(WINDOW_TZ)
+    minute = t.hour * 60 + t.minute
+    start, end = w
+    return start <= minute < end if start < end else (minute >= start or minute < end)
 DAILY_STOP_REASONS = ("loss_limit", "profit_target")   # pauses that end automatically at the next session
 
 
@@ -197,6 +219,7 @@ class FollowerState:
             self.cfg["master_id"] = cfg.get("master_id") if cfg.get("master_id") in MASTER_IDS else MASTER_IDS[0]
         self.id = cfg["id"]
         self.ws: Optional[WebSocket] = None
+        self.window_skipped: set = set()   # master order ids not copied because they came outside copy hours
         # A stop/pause made on the pages or admin page is saved, so it survives restarts and redeploys.
         self.paused = bool((saved or {}).get("paused", False))
         self.pause_reason: Optional[str] = "manual" if self.paused else None   # "loss_limit", "profit_target" or "manual"
@@ -403,6 +426,16 @@ async def fan_out(master_id: str, parts: list, t0: Optional[float] = None) -> No
         if fs.paused:
             continue
         oid, inst, action, otype, qty, limit, stop, oco, tif = parts[2:11]
+        is_exit = len(parts) > 11 and parts[11] == "x"
+        holds = bool(canon_positions(fs.positions).get(normalize_inst(inst)))
+        if kind == "new" and not in_copy_window(fs) and (not is_exit or not holds):
+            # Outside this follower's copy hours: no new trades. Stops/targets of a trade it already holds
+            # still go through, so an open position is still managed and closed with the master.
+            fs.window_skipped.add(oid)
+            log_event("skipped", fs.id, f"outside copy hours: {'|'.join(parts[1:])}")
+            continue
+        if oid in fs.window_skipped:
+            continue  # changes to an order this follower never got
         q = scale_qty(int(qty), fs)
         # Master add-on v10 adds a 12th field: "x" marks a stop/target that closes the master's position.
         # Followers (v10) only place those against a position they actually hold. Older add-ons ignore it.
@@ -424,6 +457,22 @@ async def run_master_job(master_id: str, job: tuple) -> None:
     elif what == "flat":
         inst, keep = payload
         await follow_master_flat(master_id, inst, keep)
+    elif what == "pos":
+        inst, pos, keep = payload
+        await follow_master_position(master_id, inst, pos, keep)
+
+
+async def follow_master_position(master_id: str, inst: str, pos: int, keep: str) -> None:
+    """The master just opened or added to a position (sent by master add-on v11 on every increase).
+    Each follower checks this ~1.5 s later and, only if its own copy of the entry didn't get it there,
+    enters the difference at market. It never reduces a position, so copied entries are never doubled."""
+    ms = MASTER_STATE[master_id]
+    if master_locked(ms) or ms["paused"]:
+        return
+    targets = [fs for fs in FOLLOWERS
+               if fs.cfg["master_id"] == master_id and not fs.paused and fs.ws is not None and in_copy_window(fs)]
+    await asyncio.gather(*(send(fs, "catchup", f"{follower_inst_name(fs, inst)}|{expected_position(pos, fs)}|{keep}")
+                           for fs in targets))
 
 
 async def master_worker(master_id: str) -> None:
@@ -566,6 +615,11 @@ async def monitor() -> None:
                     await alert(f"Follower {fs.id} connected but no heartbeat")
                 continue
             fs.stale_alerted = False
+            if not in_copy_window(fs) and not any(fs.positions.values()):
+                fs.strikes = 0   # outside copy hours and flat: the master's trades are not ours to match
+                continue
+            if len(fs.window_skipped) > 500:
+                fs.window_skipped.clear()
             ms = MASTER_STATE[fs.cfg["master_id"]]
             expected = {i: expected_position(p, fs) for i, p in canon_positions(ms["positions"]).items() if p}
             actual = canon_positions(fs.positions)
@@ -682,6 +736,14 @@ async def master_event(request: Request, x_master_key: Optional[str] = Header(de
         return master_reply(master["id"], ms)
 
     log_event("master", master["id"], body)
+    if parts[0] == "order" and len(parts) >= 4 and parts[1] == "pos":
+        try:
+            pos = int(parts[3])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="malformed position message")
+        ms["positions"] = {**ms["positions"], parts[2]: pos}
+        await dispatch(master["id"], ("pos", (parts[2], pos, parts[4] if len(parts) > 4 else ""), t0))
+        return master_reply(master["id"], ms)
     if parts[0] == "order" and len(parts) >= 3 and parts[1] == "flat":
         # Sent by the master add-on the instant it goes flat in an instrument, even for trades shorter than
         # a heartbeat. Followers close leftovers and cancel copied orders the master no longer has.
@@ -886,6 +948,8 @@ async def status(x_admin_key: Optional[str] = Header(default=None)):
                 "effective_cap": effective_cap(fs),
                 "daily_loss_limit": float(fs.cfg.get("daily_loss_limit") or 0),
                 "daily_profit_target": float(fs.cfg.get("daily_profit_target") or 0),
+                "copy_window": fs.cfg.get("copy_window") or "",
+                "in_window": in_copy_window(fs),
                 "delay_avg_ms": round(sum(fs.delays) / len(fs.delays)) if fs.delays else None,
                 "delay_last_ms": round(fs.delays[-1]) if fs.delays else None,
             }
@@ -919,6 +983,15 @@ def validate_settings(body: dict, fields: tuple) -> dict:
                 raise HTTPException(status_code=400, detail="The daily max profit can't be negative (use 0 for no limit).")
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Please enter numbers only.")
+    if "copy_window" in fields and "copy_window" in body and body["copy_window"] is not None:
+        w = str(body["copy_window"]).strip()
+        if w:
+            pw = parse_window(w)
+            if not pw:
+                raise HTTPException(status_code=400, detail="Copy hours must look like 08:30-11:00 (24-hour, Chicago time).")
+            if pw[0] == pw[1]:
+                raise HTTPException(status_code=400, detail="Copy hours need a different start and end time.")
+        out["copy_window"] = w
     if has("master_id"):
         if body["master_id"] not in MASTER_IDS:
             raise HTTPException(status_code=400, detail="That master account doesn't exist.")
@@ -1084,7 +1157,22 @@ def master_slot_status(m: dict) -> dict:
         "locked": master_locked(ms),
         "paused": ms["paused"],
         "followers_connected": any(fs.cfg["master_id"] == m["id"] and fs.ws is not None for fs in FOLLOWERS),
+        "followers": [{"id": fs.id, "connected": fs.ws is not None, "paused": fs.paused,
+                       "copy_window": fs.cfg.get("copy_window") or "", "in_window": in_copy_window(fs)}
+                      for fs in FOLLOWERS if fs.cfg["master_id"] == m["id"]],
     }
+
+
+@app.post("/me/master/follower-window")
+async def master_sets_follower_window(body: dict = Body(...), id: Optional[str] = None, follower: str = "",
+                                      x_master_key: Optional[str] = Header(default=None)):
+    """The master can set copy hours for the followers that copy it."""
+    m = my_master(x_master_key, id)
+    fs = FOLLOWER_BY_ID.get(follower)
+    if fs is None or fs.cfg["master_id"] != m["id"]:
+        raise HTTPException(status_code=404, detail="That follower doesn't copy this master.")
+    await apply_settings(fs, validate_settings(body, ("copy_window",)), f"master {m['id']}")
+    return {"ok": True}
 
 
 @app.get("/me/master")
@@ -1204,6 +1292,8 @@ def follower_slot_status(fs: FollowerState) -> dict:
         "daily_loss_limit": float(fs.cfg.get("daily_loss_limit") or 0),
         "daily_profit_target": float(fs.cfg.get("daily_profit_target") or 0),
         "master_id": fs.cfg["master_id"],
+        "copy_window": fs.cfg.get("copy_window") or "",
+        "in_window": in_copy_window(fs),
         "master": {
             "name": fs.cfg["master_id"],
             "online": master_online(ms),
@@ -1230,7 +1320,7 @@ async def my_follower_status(x_follower_key: Optional[str] = Header(default=None
 async def my_follower_settings(body: dict = Body(...), id: Optional[str] = None,
                                x_follower_key: Optional[str] = Header(default=None)):
     fs = my_follower(x_follower_key, id)
-    fields = ("multiplier", "max_contracts", "daily_loss_limit", "daily_profit_target", "master_id")
+    fields = ("multiplier", "max_contracts", "daily_loss_limit", "daily_profit_target", "master_id", "copy_window")
     await apply_settings(fs, validate_settings(body, fields), fs.id)
     return {"ok": True}
 

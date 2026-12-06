@@ -43,6 +43,10 @@
   dt { color: var(--muted); font-size: 15px; } dd { margin: 0; font-size: 20px; font-weight: 600; }
   label.field { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 15px; }
   label.field + label.field { margin-top: 14px; }
+  label.check { display: flex; align-items: center; gap: 8px; margin-top: 16px; font-size: 15px; }
+  label.check input { width: 18px; height: 18px; }
+  .win-times { display: flex; gap: 12px; margin-top: 10px; }
+  .win-times label.field { flex: 1; margin-top: 0 !important; }
   input, select { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 12px; font-size: 18px; width: 100%; }
   .btn { width: 100%; margin-top: 14px; border: 0; border-radius: 6px; padding: 14px; font-weight: 700; font-size: 18px; cursor: pointer; background: var(--ink); color: var(--surface); }
   .btn.stop { background: var(--bad); color: #fff; }
@@ -174,6 +178,12 @@
         <input id="profit" type="number" step="50" min="0" inputmode="decimal" required>
       </label>
       <p class="muted">If today's profit reaches this, your positions are closed and copying stops for the day. 0 = no limit.</p>
+      <label class="check"><input id="winOn" type="checkbox"> Only copy during set hours</label>
+      <div id="winTimes" class="win-times" hidden>
+        <label class="field">From <input id="winStart" type="time" step="300"></label>
+        <label class="field">To <input id="winEnd" type="time" step="300"></label>
+      </div>
+      <p class="muted">Chicago time (CME exchange time). Outside these hours no new trades are copied; a trade already open is still managed until the master closes it. Times can cross midnight, e.g. 18:00 to 02:00.</p>
       <button id="saveBtn" class="btn" type="submit" disabled>Save settings</button>
     </form>
 
@@ -294,6 +304,10 @@
     } else if (s.paused && s.pause_reason === "profit_target") {
       cls = "good"; text = "Done for today";
       note = "Your daily max profit was reached, so your positions were closed. Copying starts again automatically at the next session (6 pm ET).";
+    } else if (!s.paused && s.copy_window && !s.in_window) {
+      const w = s.copy_window.split("-");
+      cls = "amber"; text = "Outside copy hours";
+      note = "New trades are copied from " + w[0] + " to " + w[1] + " Chicago time. A trade already open is still managed until the master closes it.";
     } else if (s.master && s.master.paused) {
       cls = "amber"; text = "Master paused";
       note = "The master has paused copying. New trades will be copied again when the master resumes.";
@@ -353,11 +367,16 @@
         + ", so larger multiplier sizes are cut down to " + s.local_cap + ". Raise max_contracts in follower.txt (or remove it) to use the full size.";
     } else cw.hidden = true;
 
-    if (!dirty && !["mult", "maxc", "loss", "profit"].includes(document.activeElement && document.activeElement.id)) {
+    if (!dirty && !["mult", "maxc", "loss", "profit", "winOn", "winStart", "winEnd"].includes(document.activeElement && document.activeElement.id)) {
       $("mult").value = s.multiplier;
       $("maxc").value = s.max_contracts;
       $("loss").value = s.daily_loss_limit;
       $("profit").value = s.daily_profit_target;
+      const w = (s.copy_window || "").split("-");
+      $("winOn").checked = !!s.copy_window;
+      $("winStart").value = s.copy_window ? w[0] : "08:30";
+      $("winEnd").value = s.copy_window ? w[1] : "15:00";
+      $("winTimes").hidden = !s.copy_window;
     }
   }
 
@@ -439,7 +458,8 @@
     catch (e) { if (e.message !== "unauthorized") $("stateNote").textContent = "Can't reach the server. Retrying…"; }
   }
 
-  ["mult", "maxc", "loss", "profit"].forEach((id) => $(id).addEventListener("input", () => { dirty = true; $("saveBtn").disabled = false; }));
+  ["mult", "maxc", "loss", "profit", "winStart", "winEnd"].forEach((id) => $(id).addEventListener("input", () => { dirty = true; $("saveBtn").disabled = false; }));
+  $("winOn").addEventListener("change", () => { $("winTimes").hidden = !$("winOn").checked; dirty = true; $("saveBtn").disabled = false; });
 
   $("settings").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -448,7 +468,9 @@
       max_contracts: Number($("maxc").value),
       daily_loss_limit: parseFloat($("loss").value || "0"),
       daily_profit_target: parseFloat($("profit").value || "0"),
+      copy_window: $("winOn").checked ? ($("winStart").value + "-" + $("winEnd").value) : "",
     };
+    if ($("winOn").checked && (!$("winStart").value || !$("winEnd").value)) { toast("Pick both a start and an end time for copy hours.", true); return; }
     if (!Number.isInteger(body.multiplier) || body.multiplier < 1) { toast("The multiplier must be a whole number: 1, 2, 3…", true); return; }
     if (!Number.isInteger(body.max_contracts) || body.max_contracts < 1) { toast("Max contracts must be a whole number of at least 1.", true); return; }
     if (Number.isNaN(body.daily_loss_limit) || Number.isNaN(body.daily_profit_target)) { toast("Please enter numbers only.", true); return; }

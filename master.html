@@ -65,6 +65,21 @@
   body.compact .popout { display: none; }
   .popout { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 14px; margin: 0 0 16px; }
   .muted.good { color: var(--good); font-weight: 600; }
+  .fw-row { border-top: 1px solid var(--line); padding: 12px 0; }
+  .fw-row:first-of-type { border-top: 0; }
+  .fw-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .fw-name { font-weight: 700; }
+  .fw-state { font-size: 14px; }
+  .fw-hours { color: var(--muted); font-size: 15px; margin-top: 2px; }
+  .fw-edit { margin-top: 10px; }
+  .fw-edit .times { display: flex; gap: 12px; margin-top: 8px; }
+  .fw-edit .times label { flex: 1; }
+  .fw-edit .row-btns { display: flex; gap: 10px; }
+  .fw-edit .row-btns .btn { margin-top: 10px; padding: 10px; font-size: 16px; }
+  .fw-check { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+  .fw-check input { width: 18px; height: 18px; }
+  .fw-edit .fw-cancel { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .fw-change { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 14px; margin-top: 8px; }
   .muted.bad { color: var(--bad); font-weight: 600; }
   .big.good { color: var(--good); } .big.bad { color: var(--bad); }
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
@@ -128,6 +143,13 @@
       <button id="profitBtn" class="btn" type="submit" disabled>Save</button>
       <p class="muted">When today's P&amp;L reaches this, your account and every follower are flattened and copying stops until 6 pm ET. 0 = no limit.</p>
     </form>
+
+    <div class="card">
+      <h2 style="margin:0 0 4px;font-size:18px">Follower copy hours</h2>
+      <p class="muted" style="margin-top:0">Chicago time. Outside its hours a follower copies no new trades; a trade already open is still managed until you close it.</p>
+      <div id="fwList"></div>
+      <p id="fwEmpty" class="muted" hidden>No followers copy this account.</p>
+    </div>
 
     <div class="card">
       <label class="field" for="accountSelect">Change to
@@ -209,7 +231,9 @@
   }
 
   function render(s) {
+    if (!last || last.id !== s.id) { $("fwList").innerHTML = ""; }
     last = s;
+    renderFollowers(s.followers || []);
     const st = $("status");
     st.className = "status " + (s.online ? "good" : "bad");
     st.lastElementChild.textContent = s.online ? "NinjaTrader connected" : "NinjaTrader not connected";
@@ -298,6 +322,71 @@
   function updateButton() {
     const s = last;
     $("switchBtn").disabled = !s || !s.online || !$("accountSelect").value || $("accountSelect").value === s.account || !!s.switching_to;
+  }
+
+  function fwStateText(f) {
+    if (!f.connected) return ["Offline", "bad"];
+    if (f.paused) return ["Paused", "amber"];
+    if (f.copy_window && !f.in_window) return ["Outside copy hours", "amber"];
+    return ["Copying", "good"];
+  }
+
+  function renderFollowers(list) {
+    const box = $("fwList");
+    $("fwEmpty").hidden = list.length > 0;
+    const ids = new Set(list.map((f) => f.id));
+    Array.from(box.children).forEach((row) => { if (!ids.has(row.dataset.id)) row.remove(); });
+    list.forEach((f) => {
+      let row = Array.from(box.children).find((r) => r.dataset.id === f.id);
+      if (!row) {
+        row = document.createElement("div");
+        row.className = "fw-row"; row.dataset.id = f.id;
+        row.innerHTML = '<div class="fw-head"><span class="fw-name"></span><span class="fw-state"></span></div>'
+          + '<div class="fw-hours"></div><button type="button" class="fw-change">Change hours</button>';
+        row.querySelector(".fw-name").textContent = f.id;
+        row.querySelector(".fw-change").addEventListener("click", () => openFwEditor(row));
+        box.appendChild(row);
+      }
+      row._f = f;
+      const [txt, cls] = fwStateText(f);
+      const st = row.querySelector(".fw-state"); st.textContent = txt; st.className = "fw-state " + cls;
+      if (row.dataset.editing !== "1") {
+        row.querySelector(".fw-hours").textContent = f.copy_window
+          ? "Copies " + f.copy_window.replace("-", " to ") + " Chicago time" : "Copies all the time";
+      }
+    });
+  }
+
+  function openFwEditor(row) {
+    if (row.dataset.editing === "1") return;
+    row.dataset.editing = "1";
+    const f = row._f, w = (f.copy_window || "").split("-");
+    row.querySelector(".fw-change").hidden = true;
+    const ed = document.createElement("div");
+    ed.className = "fw-edit";
+    ed.innerHTML = '<label class="fw-check"><input type="checkbox" class="on"> Only copy during set hours</label>'
+      + '<div class="times"><label class="field">From <input type="time" step="300" class="from"></label>'
+      + '<label class="field">To <input type="time" step="300" class="to"></label></div>'
+      + '<div class="row-btns"><button type="button" class="btn save">Save</button>'
+      + '<button type="button" class="btn fw-cancel cancel">Cancel</button></div>';
+    const on = ed.querySelector(".on"), times = ed.querySelector(".times");
+    on.checked = !!f.copy_window; times.hidden = !on.checked;
+    ed.querySelector(".from").value = f.copy_window ? w[0] : "08:30";
+    ed.querySelector(".to").value = f.copy_window ? w[1] : "15:00";
+    on.addEventListener("change", () => { times.hidden = !on.checked; });
+    const close = () => { ed.remove(); row.dataset.editing = ""; row.querySelector(".fw-change").hidden = false; renderFollowers(last ? last.followers || [] : []); };
+    ed.querySelector(".cancel").addEventListener("click", close);
+    ed.querySelector(".save").addEventListener("click", async () => {
+      const from = ed.querySelector(".from").value, to = ed.querySelector(".to").value;
+      if (on.checked && (!from || !to)) { toast("Pick both a start and an end time.", true); return; }
+      try {
+        await api(withId("/me/master/follower-window") + "&follower=" + encodeURIComponent(f.id), "POST",
+                  { copy_window: on.checked ? from + "-" + to : "" });
+        toast("Copy hours saved for " + f.id + ".");
+        close(); refresh();
+      } catch (e) { if (e.message !== "unauthorized") toast(e.message, true); }
+    });
+    row.appendChild(ed);
   }
 
   async function refresh() {
