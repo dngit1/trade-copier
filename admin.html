@@ -64,6 +64,9 @@
   .facts dd { margin: 0; font-size: 20px; font-weight: 600; white-space: pre-line; }
   .pos-long { color: var(--long); } .pos-short { color: var(--short); }
 
+  label.check { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+  label.check input { width: 18px; height: 18px; }
+  .win-times[hidden] { display: none; }
   .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; }
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); }
   label.field input, label.field select {
@@ -379,6 +382,15 @@
       v.loss = numberField("Daily loss limit ($, 0 = off)", "loss-" + id, "50", "0");
       v.profit = numberField("Daily max profit ($, 0 = off)", "profit-" + id, "50", "0");
       [v.mult, v.max, v.loss, v.profit].forEach((fld) => fld.input.addEventListener("input", () => { v.dirty = true; v.save.disabled = false; }));
+      v.winOn = el("input", { id: "winon-" + id, type: "checkbox" });
+      v.winFrom = el("input", { id: "winfrom-" + id, type: "time", step: "300" });
+      v.winTo = el("input", { id: "winto-" + id, type: "time", step: "300" });
+      v.winTimes = el("div", { class: "fields win-times" }, [
+        el("label", { class: "field", for: "winfrom-" + id }, [document.createTextNode("Copy from (Chicago time)"), v.winFrom]),
+        el("label", { class: "field", for: "winto-" + id }, [document.createTextNode("Copy until (Chicago time)"), v.winTo]),
+      ]);
+      v.winOn.addEventListener("change", () => { v.winTimes.hidden = !v.winOn.checked; v.dirty = true; v.save.disabled = false; });
+      [v.winFrom, v.winTo].forEach((i) => i.addEventListener("input", () => { v.dirty = true; v.save.disabled = false; }));
       v.masterSel = el("select", { id: "msel-" + id });
       v.masterSel.addEventListener("change", () => { v.dirty = true; v.save.disabled = false; });
       v.acctSelect = el("select", { id: "acct-f-" + id });
@@ -399,6 +411,9 @@
           el("label", { class: "field", for: "msel-" + id }, [document.createTextNode("Copy from master"), v.masterSel]),
           v.mult.node, v.max.node, v.loss.node, v.profit.node,
         ]),
+        el("label", { class: "check", for: "winon-" + id }, [v.winOn, document.createTextNode(" Only copy during set hours")]),
+        v.winTimes,
+        el("p", { class: "hint", text: "Outside its copy hours this follower takes no new trades; a trade already open is still managed until the master closes it. Hours can cross midnight, e.g. 18:00 to 02:00." }),
         el("p", { class: "hint", text: "Example: master trades 1, multiplier 3 → follower trades 3 (up to max contracts). The max contracts in the follower's own follower.txt still applies as a hard cap on their computer." }),
         el("div", { class: "actions" }, [v.save, v.toggle, v.sync, v.pauseFlat]),
       ]);
@@ -411,6 +426,7 @@
     else if (f.paused && f.pause_reason === "profit_target") { state = "Done: max profit (resumes 6 pm ET)"; cls = "ok"; }
     else if (f.paused) { state = "Paused"; cls = "warn"; }
     else if (f.mismatch) { state = "Position mismatch"; cls = "bad"; }
+    else if (f.copy_window && !f.in_window) { state = "Outside copy hours"; cls = "warn"; }
     else { state = "Copying"; cls = "ok"; }
     v.pill.textContent = state;
     v.pill.className = "pill " + cls;
@@ -428,6 +444,7 @@
         : String(f.effective_cap != null ? f.effective_cap : f.max_contracts)),
       fact("Position", positionsText(f.positions)),
       fact("Follows", f.master),
+      fact("Copy hours", f.copy_window ? f.copy_window.replace("-", " to ") + " CT" : "All the time"),
     );
     v.data = f;
     if (!v.dirty && document.activeElement !== v.masterSel) {
@@ -451,6 +468,11 @@
       v.max.input.value = f.max_contracts;
       v.loss.input.value = f.daily_loss_limit;
       v.profit.input.value = f.daily_profit_target;
+      const w = (f.copy_window || "").split("-");
+      v.winOn.checked = !!f.copy_window;
+      v.winFrom.value = f.copy_window ? w[0] : "08:30";
+      v.winTo.value = f.copy_window ? w[1] : "15:00";
+      v.winTimes.hidden = !f.copy_window;
     }
     v.toggle.textContent = f.paused ? "Resume copying" : "Pause copying";
     v.toggle.onclick = () => (f.paused ? resume(id) : pause(id, false));
@@ -497,7 +519,9 @@
       daily_loss_limit: parseFloat(v.loss.input.value || "0"),
       daily_profit_target: parseFloat(v.profit.input.value || "0"),
       master_id: v.masterSel.value,
+      copy_window: v.winOn.checked ? v.winFrom.value + "-" + v.winTo.value : "",
     };
+    if (v.winOn.checked && (!v.winFrom.value || !v.winTo.value)) { toast("Pick both copy-hours times for " + id + ".", true); return; }
     if ([body.multiplier, body.max_contracts, body.daily_loss_limit, body.daily_profit_target].some((n) => Number.isNaN(n))) {
       toast("Fill in all the numbers before saving.", true);
       return;
